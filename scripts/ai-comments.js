@@ -17,6 +17,7 @@
  *   node scripts/ai-comments.js --force         # 全部重生成（覆盖已有）
  *   node scripts/ai-comments.js --limit 50      # 只处理前 50 篇（调试）
  *   node scripts/ai-comments.js --conc 10       # 10 并发
+ *   node scripts/ai-comments.js --budget 420     # 最多跑 7 分钟，到点保存进度正常收工
  */
 
 'use strict';
@@ -53,6 +54,11 @@ const limitIdx = args.indexOf('--limit');
 const LIMIT = limitIdx >= 0 ? parseInt(args[limitIdx + 1], 10) : Infinity;
 const concIdx = args.indexOf('--conc');
 const CONC = Math.max(1, Math.min(20, concIdx >= 0 ? parseInt(args[concIdx + 1], 10) : 6));
+// 2026-12-25 总时长预算：到点保存进度正常收工，避免重试套重试跑满 CI 的 90 分钟上限
+const budgetIdx = args.indexOf('--budget');
+const BUDGET_SECONDS = Math.max(10, budgetIdx >= 0 ? parseInt(args[budgetIdx + 1], 10) : (parseInt(process.env.AI_BUDGET_SECONDS, 10) || 480));
+const DEADLINE = Date.now() + BUDGET_SECONDS * 1000;
+let fatalError = null; // 令牌失效 / 余额耗尽等不可恢复错误，触发后立即止损
 
 if (!KEY) { console.error('[ai-comments] 未找到 SiliconFlow key（llm-config.js 或 SF_KEY）'); process.exit(2); }
 
@@ -147,7 +153,7 @@ function callModel(prompt) {
   const payload = JSON.stringify({
     model: MODEL,
     messages: [
-      { role: 'system', content: '你是中文公众号评论区模拟器，只输出合法 JSON，不要任何解释文字。' },
+      { role: 'system', content: '你是中文公众号评论区模拟器，只输出合法 JSON，不要任何解���文字。' },
       { role: 'user', content: prompt }
     ],
     temperature: 0.9,
@@ -163,29 +169,34 @@ function callModel(prompt) {
   return new Promise((resolve, reject) => {
     let retries = 0;
     function attempt() {
+      if (fatalError || Date.now() >= DEADLINE) return reject(fatalError || new Error('budget reached'));
       const req = https.request({ hostname: u.hostname, path: u.pathname, method: 'POST', headers }, (res) => {
         let data = '';
         res.on('data', (c) => { data += c; });
         res.on('end', () => {
           let parsed = null;
           try { parsed = JSON.parse(data); } catch (e) { /* not json */ }
-          if (!parsed) { if (retries++ < 5) return setTimeout(attempt, 1000 * retries); return reject(new Error('bad response')); }
-          // 余额不足：尽快退出，避免无谓重试
-          if (parsed.error && parsed.error.code === 30001) return reject(new Error('402 余额不足'));
+          if (!parsed) { if (retries++ < 2 && Date.now() < DEADLINE) return setTimeout(attempt, 1000 * retries); return reject(new Error('bad response')); }
+          // 不可恢复错误（余额不足 / 令牌失效）：立即止损，不再逐篇重试把整轮拖垮
+          const errCode = parsed.error && parsed.error.code;
+          if (res.statusCode === 401 || errCode === 30001 || errCode === 30014) {
+            fatalError = new Error(res.statusCode === 401 || errCode === 30014 ? 'API key invalid (401/30014)' : '402 余额不足');
+            return reject(fatalError);
+          }
           if (parsed.error) {
-            if (retries++ < 5) return setTimeout(attempt, 1200 * retries);
+            if (retries++ < 2 && Date.now() < DEADLINE) return setTimeout(attempt, 1200 * retries);
             return reject(new Error((parsed.error && parsed.error.message) || ('api ' + res.statusCode)));
           }
           const content = parsed.choices && parsed.choices[0] && parsed.choices[0].message && parsed.choices[0].message.content;
-          if (!content) { if (retries++ < 5) return setTimeout(attempt, 1000 * retries); return reject(new Error('empty content')); }
+          if (!content) { if (retries++ < 2 && Date.now() < DEADLINE) return setTimeout(attempt, 1000 * retries); return reject(new Error('empty content')); }
           resolve(content);
         });
       });
       req.on('error', (e) => {
-        if (retries++ < 3) return setTimeout(attempt, 800 * retries);
+        if (retries++ < 2 && Date.now() < DEADLINE) return setTimeout(attempt, 800 * retries);
         reject(e);
       });
-      req.setTimeout(30000, () => { req.destroy(); if (retries++ < 3) return setTimeout(attempt, 800 * retries); reject(new Error('timeout')); });
+      req.setTimeout(30000, () => { req.destroy(); if (retries++ < 2 && Date.now() < DEADLINE) return setTimeout(attempt, 800 * retries); reject(new Error('timeout')); });
       req.write(body);
       req.end();
     }
@@ -226,7 +237,7 @@ async function generateOne(t) {
         }));
       if (!comments.length) { lastErr = new Error('no valid comment'); continue; }
       return comments;
-    } catch (e) { lastErr = e; }
+    } catch (e) { if (fatalError || Date.now() >= DEADLINE) throw e; lastErr = e; }
   }
   throw lastErr || new Error('generate failed');
 }
@@ -246,18 +257,19 @@ const total = tasks.length;
 let idx = 0;
 
 async function worker() {
-  while (idx < tasks.length) {
+  while (idx < tasks.length && !fatalError && Date.now() < DEADLINE) {
     const i = idx++;
     const t = tasks[i];
     try {
       const comments = await generateOne(t);
       review[t.key] = { comments };
       done++;
-      if (done % 20 === 0 || done === total) {
+      if (done % 10 === 0 || done === total || Date.now() >= DEADLINE) {
         console.log(`[ai-comments] 进度 ${done}/${total} 成功 | 失败 ${failed}`);
         safeWrite(review);
       }
     } catch (e) {
+      if (fatalError || Date.now() >= DEADLINE) break;
       failed++;
       console.warn(`[ai-comments] 失败(${t.key}): ${e.message}`);
     }
@@ -269,5 +281,6 @@ async function worker() {
   for (let w = 0; w < CONC; w++) workers.push(worker());
   await Promise.all(workers);
   safeWrite(review);
-  console.log(`[ai-comments] 完成。成功 ${done} / ${total}，失败 ${failed}。输出: ${OUT}`);
+  const stopReason = fatalError ? `提前止损（${fatalError.message}）` : (Date.now() >= DEADLINE ? '到达时长预算，保存进度后正常收工' : '全部处理完毕');
+  console.log(`[ai-comments] 完成：${stopReason}。成功 ${done} / ${total}，失败 ${failed}。输出: ${OUT}`);
 })();
