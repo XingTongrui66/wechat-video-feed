@@ -51,12 +51,19 @@ jobs:
         run: node scripts/update-official-feed.js
 
       # AI 评论：增量生成（已有评论的文章会跳过）。
-      # 失败不拦路：生成失败/402/没 key 时只打 ::warning:: 注解（在运行页可见），本轮不动评论，
-      # 后面的 strip / 上传 / 提交照常执行，避免“评论服务一出问题整条链路冻结、数据不更新”；下一轮增量自动补。
+      # 2026-12-25 修复：此前本步骤没有总时长刹车，key 失效/限流时重试套重试跑满 90 分钟，
+      # GitHub 强制取消整轮，导致后面的 COS 上传连续十天被跳过、公众号停在 12-15。
+      # 现在三层保护：脚本内 7 分钟预算优雅收工保存进度 → shell 8 分钟硬超时 → 步骤 continue-on-error。
+      # 无论评论成败都不再阻断公众号/看一看/正文发布到 COS；下一轮增量自动补评论。
       - name: Generate AI comments (incremental)
+        timeout-minutes: 12
+        continue-on-error: true
         env:
           SF_KEY: ${{ secrets.SF_KEY }}
-        run: node scripts/ai-comments.js --conc 4 || echo "::warning::AI 评论生成失败（密钥/额度/网络），本轮跳过，其余步骤照常，下一轮自动补"
+          AI_BUDGET_SECONDS: '420'
+        run: |
+          timeout -k 15s 480s node scripts/ai-comments.js --conc 4 \
+            || echo "::warning::AI 评论超时/失败（密钥/额度/网络/预算），本轮跳过，其余步骤照常，下一轮自动补"
 
       # 剥离正文为单篇小文件 data/articles/{id}.json（幂等）：
       # 保证 official-feed.json 里每一篇有标题的文章，都配一个可独立拉取的正文章节。
